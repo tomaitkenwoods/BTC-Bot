@@ -1,10 +1,52 @@
-# BTC-Bot — Polymarket BTC Up/Down Trading Bot
+# Polymarket trading bot (paper trading only)
 
-Automated trading bot for Polymarket's BTC Up/Down prediction markets, with Kelly-aware sizing, multi-strategy aggregation, decision-log diagnostics, and a live web dashboard.
+**A trading bot for Polymarket's "will Bitcoin go up or down" markets, built to
+be tested on paper before it is ever trusted with money. It cannot place a real
+order: live trading is switched off in the code.**
 
-> **⚠️ Live mode is currently disabled by a hard guard.** Live order placement requires EIP-712 signing which has not yet been implemented. Use paper mode (`mode: paper`) for development and backtesting. See [`DESIGN.md`](DESIGN.md) for the architectural overview.
+## In plain terms
+
+Polymarket runs short markets on whether Bitcoin will finish above or below a
+price in the next 5 minutes, 15 minutes, hour, 4 hours or day. This bot:
+
+- **Watches** those markets and the Bitcoin price on Binance.
+- **Decides** using several strategies whose signals are combined into one view.
+- **Sizes** each paper trade with a risk manager that caps exposure.
+- **Records** every decision, including every trade it chose not to take and
+  why, so its behaviour can be checked afterwards.
+- **Shows** all of it on a live dashboard.
+
+Before live trading could be switched on, a paper run has to pass nine checks
+set in advance, including at least 30 days, at least 500 round trips, a profit
+after fees and no unhandled errors. The table is under "The nine gate metrics"
+below. No such run is recorded in this repo, so there are no performance
+figures to quote.
+
+## Also in this repo: weather-market research
+
+The same scaffolding was used to study Polymarket's temperature markets, in
+[`polymarket-weather-recon/`](polymarket-weather-recon/). The main result is a
+negative one. A simple rule that looked profitable on New York markets was
+tested on four other cities it had not been tuned on, and lost money there:
+a return of -3.3% before fees and -5.6% after a 2% fee, over 282 entries
+([report](polymarket-weather-recon/reports/backtest_p1_market.md)).
+
+## Status
+
+| Part | State |
+|---|---|
+| Paper trading and dashboard | Working |
+| Live trading | Disabled. Order signing is not implemented and the bot refuses to start in live mode. |
+| Weather-market research | Paused. The rule tested so far does not hold up out of sample. |
+
+This is a working repo. The session handoff notes and audit files are left in
+place as they were written.
+
+Built with Claude Code as the coding assistant.
 
 ---
+
+# Technical detail
 
 ## Quick Start
 
