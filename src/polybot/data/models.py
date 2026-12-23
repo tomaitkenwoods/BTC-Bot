@@ -33,6 +33,11 @@ class OrderStatus(str, Enum):
     EXPIRED = "EXPIRED"
 
 
+class PositionStatus(str, Enum):
+    OPEN = "OPEN"
+    CLOSED = "CLOSED"
+
+
 class AlertLevel(str, Enum):
     INFO = "INFO"
     WARNING = "WARNING"
@@ -144,6 +149,12 @@ class Signal:
 
 @dataclass
 class Order:
+    """Order is the unit passed to the execution engine.
+
+    `metadata` is copied verbatim from the originating Signal so the
+    execution engine can read fields like `is_dual_direction`, `no_token_id`,
+    `legs_max_age_ms`, `is_maker_only`, `fair_value`, `edge_bps`, etc.
+    """
     market_id: str
     token_id: str
     side: Side
@@ -158,6 +169,7 @@ class Order:
     expires_at: datetime | None = None
     filled_size: float = 0.0
     avg_fill_price: float = 0.0
+    metadata: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -175,20 +187,21 @@ class Fill:
 class Position:
     market_id: str
     token_id: str
-    outcome: str
     side: Side
     size: float
     avg_entry_price: float
+    outcome: str = ""
     current_price: float = 0.0
     opened_at: datetime = field(default_factory=datetime.utcnow)
     strategy: str = ""
+    status: PositionStatus = PositionStatus.OPEN
+    unrealized_pnl: float = 0.0
 
     @property
     def notional(self) -> float:
         return self.size * self.avg_entry_price
 
-    @property
-    def unrealized_pnl(self) -> float:
+    def compute_unrealized_pnl(self) -> float:
         if self.side == Side.BUY:
             return self.size * (self.current_price - self.avg_entry_price)
         return self.size * (self.avg_entry_price - self.current_price)

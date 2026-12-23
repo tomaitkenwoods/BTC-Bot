@@ -1,44 +1,67 @@
-"""Entry point — BTC Up/Down trading bot.
+"""Bot orchestrator — wires components, runs trading loop, handles fills/exits.
 
-Major changes in this rewrite:
-1. Per-market cooldown (was: global 5s cooldown; now: 2s per (strategy, market))
-2. Multiple trades per cycle (was: 1 globally; now: up to max_trades_per_cycle, ≤1 per market)
-3. 500ms trading loop (was: 1000ms) — doubles signal opportunity
-4. Decision log integration (boundary_decay added; latency_arb / momentum_lag removed)
-5. High-confidence cooldown override
-6. STRATEGY_REGISTRY no longer auto-imports the killed strategies, but they remain
-   in the strategies/ folder for git history
+PATCHED v4:
+1. sig.metadata is now copied into order.metadata when constructing orders
+   (previously lost — Order had no metadata field)
+2. Paper-mode bankroll comes from config.risk.bankroll_usd (was hardcoded 500)
+3. Live mode is hard-guarded at startup — refuses to start unless
+   config.bot.allow_live=True AND data.client.LIVE_TRADING_ENABLED=True
+4. _force_closed_markets is now {market_id: expiry_ts} dict, pruned each cycle
+5. AlertManager is wired into CircuitBreaker via set_alert_manager()
+6. features.db cleanup task runs on FeaturesRetentionConfig schedule
+7. Graceful shutdown drain — waits up to 5s for in-flight ops to finalise
 """
 
 from __future__ import annotations
-
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
 
 import asyncio
 import os
 import signal
 import time
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
-import httpx
 import structlog
 
 from polybot.config import Config, load_config
-from polybot.data.client import PolymarketClient
-from polybot.data.exchange_feed import ExchangePriceFeed
+from polybot.data.client import (
+    LIVE_TRADING_ENABLED,
+    LiveTradingNotImplementedError,
+    PolymarketClient,
+)
+from polybot.data.exchange_feed import ExchangeFeed
 from polybot.data.features_logger import FeaturesLogger
-from polybot.data.models import Order, OrderType, Side
+from polybot.data.models import (
+    Direction,
+    Market,
+    MarketSnapshot,
+    Order,
+    OrderType,
+    Side,
+    Signal,
+)
 from polybot.data.pipeline import DataPipeline
 from polybot.data.storage import Storage
 from polybot.data.websocket import WebSocketManager
-from polybot.diagnostics import decision_log
+from polybot.diagnostics.decision_log import (
+    BlockReason,
+    block_summary,
+)
+from polybot.diagnostics.decision_log import (
+    configure as configure_decision_log,
+)
+from polybot.diagnostics.decision_log import (
+    emit as emit_decision,
+)
+from polybot.diagnostics.decision_log import (
+    shutdown as shutdown_decision_log,
+)
 from polybot.events import EventBus
 from polybot.execution.engine import ExecutionEngine
-from polybot.monitoring.alerts import AlertManager, LogChannel
+from polybot.execution.maker_orchestrator import MakerOrchestrator
+from polybot.health_monitor import get_monitor
+from polybot.monitoring.alerts import AlertManager
+from polybot.monitoring.paper_validation import PaperValidationGate
+from polybot.monitoring.telegram_alerts import TelegramAlerter
 from polybot.positions.manager import PositionManager
 from polybot.risk.circuit_breaker import CircuitBreaker
 from polybot.risk.manager import RiskManager
@@ -46,1005 +69,1030 @@ from polybot.scanner.scanner import MarketScanner
 from polybot.strategies.aggregator import StrategyAggregator
 from polybot.strategies.base import BaseStrategy
 from polybot.strategies.boundary_decay import BoundaryDecayStrategy
-from polybot.strategies.calibration_edge import CalibrationEdgeStrategy
 from polybot.strategies.dual_direction_arb import DualDirectionArbStrategy
 from polybot.strategies.maker_edge import MakerEdgeStrategy
-from polybot.strategies.market_maker import MarketMakerStrategy
-from polybot.strategies.mean_reversion import MeanReversionStrategy
-from polybot.strategies.momentum import MomentumStrategy
-from polybot.strategies.monte_carlo import MonteCarloStrategy
 from polybot.strategies.overshoot_reversion import OvershootReversionStrategy
-from polybot.strategies.volatility_breakout import VolatilityBreakoutStrategy
-
-# DELIBERATELY NOT IMPORTED (set enabled: false in config):
-# - LatencyArbStrategy: uneconomic post-Feb-2026 dynamic-fee rollout
-# - MomentumLagStrategy: overlaps overshoot_reversion
-# These files remain in strategies/ for git history.
 
 logger = structlog.get_logger()
 
+
 STRATEGY_REGISTRY: dict[str, type[BaseStrategy]] = {
-    # Active strategies
     "overshoot_reversion": OvershootReversionStrategy,
     "boundary_decay": BoundaryDecayStrategy,
     "dual_direction_arb": DualDirectionArbStrategy,
     "maker_edge": MakerEdgeStrategy,
-    # Legacy / available strategies
-    "mean_reversion": MeanReversionStrategy,
-    "momentum": MomentumStrategy,
-    "volatility_breakout": VolatilityBreakoutStrategy,
-    "market_maker": MarketMakerStrategy,
-    "monte_carlo": MonteCarloStrategy,
-    "calibration_edge": CalibrationEdgeStrategy,
 }
 
-# Lazy-import the killed strategies only if config explicitly references them.
-# This way, the registry still resolves them but we don't import unless needed.
-def _lazy_import_killed(name: str) -> type[BaseStrategy] | None:
-    if name == "latency_arb":
-        from polybot.strategies.latency_arb import LatencyArbStrategy
-        return LatencyArbStrategy
-    if name == "momentum_lag":
-        from polybot.strategies.momentum_lag import MomentumLagStrategy
-        return MomentumLagStrategy
-    return None
+
+# How long to keep a force-closed market_id in the dedupe set (seconds).
+# Once the underlying market resolves and is gone from the scanner, anything
+# longer than this is just memory waste.
+_FORCE_CLOSED_TTL_S = 24 * 3600
 
 
-DEFAULT_PAPER_BALANCE = 500.0
-_NO_SNAPSHOT_WARN_INTERVAL = 60.0
-_SETTLEMENT_BACKFILL_INTERVAL = 60.0
-_GAMMA_MARKETS_URL = "https://gamma-api.polymarket.com/markets"
-_STARTUP_FEED_TIMEOUT_S = 12.0
-_STARTUP_SCAN_TIMEOUT_S = 45.0
+# Drain window on graceful shutdown — wait for in-flight ops to ack
+_SHUTDOWN_DRAIN_S = 5.0
 
 
 class Bot:
+    """Top-level orchestrator. Wires every component, runs the cycle loop."""
+
     def __init__(self, config: Config) -> None:
         self._config = config
+        self._is_paper = config.bot.mode != "live"
         self._running = False
-        self._wallet_balance = 0.0
-        # Per-(strategy, market_id) last-trade timestamps for new cooldown logic
-        self._last_trade_times: dict[tuple[str, str], float] = {}
-        self._orderbook_cache: dict[str, float] = {}
-        self._no_snapshot_warn: dict[str, float] = {}
-        self._ob_fail_count: dict[str, int] = {}
-        self._pending_settlement: dict[str, float] = {}
-        self._backfilled: set[str] = set()
 
+        # Live-mode hard guard — fail fast at construction time if misconfigured
+        if not self._is_paper:
+            if not config.bot.allow_live:
+                raise RuntimeError(
+                    "Live mode requested but config.bot.allow_live is False. "
+                    "Set allow_live: true in your config to bypass this guard."
+                )
+            if not LIVE_TRADING_ENABLED:
+                raise RuntimeError(
+                    "Live mode requested but LIVE_TRADING_ENABLED is False in "
+                    "polybot.data.client. EIP-712 order signing must be "
+                    "implemented before live mode can be used."
+                )
+            logger.warning(
+                "live_mode_starting",
+                note="all hard guards passed; real money will be at risk",
+            )
+
+        # Configure decision log
+        configure_decision_log(
+            path=config.decision_log.path,
+            flush_every=config.decision_log.flush_every,
+        )
+
+        # Core wiring
         self._event_bus = EventBus()
-        self._storage = Storage(f"{config.bot.data_dir}/bot.db")
-        self._features_logger = FeaturesLogger(
-            db_path=f"{config.bot.data_dir}/features.db",
-            flush_interval_seconds=5.0,
-            max_buffer_rows=200,
-        )
         self._client = PolymarketClient(
-            api_key=self._safe_env(config.wallet.api_key_env),
-            private_key=self._safe_env(config.wallet.private_key_env),
+            api_key=os.environ.get(config.wallet.api_key_env, ""),
+            private_key=os.environ.get(config.wallet.private_key_env, ""),
         )
-        self._ws_manager = WebSocketManager(self._event_bus)
-        self._data_pipeline = DataPipeline()
-        self._exchange_feed = ExchangePriceFeed(
-            symbols=["BTC", "ETH", "SOL", "XRP"],
-            poll_interval=0.5,
-        )
+        self._ws = WebSocketManager(self._event_bus)
         self._scanner = MarketScanner(self._client, config.scanner, self._event_bus)
-        self._risk_manager = RiskManager(config.risk)
+        self._pipeline = DataPipeline(self._client, self._ws, self._event_bus)
+
+        self._exchange_feed = ExchangeFeed(symbol="BTC")
+        self._risk = RiskManager(config.risk)
         self._circuit_breaker = CircuitBreaker(config.risk.circuit_breakers)
-        self._position_manager = PositionManager(self._event_bus)
-        self._execution_engine = ExecutionEngine(
-            self._client, self._risk_manager, config.execution,
-            self._event_bus, is_paper=not config.is_live,
+        self._positions = PositionManager(
+            self._event_bus,
+            max_hold_seconds=config.execution.max_position_hold_seconds,
         )
-        self._alert_manager = AlertManager([LogChannel()])
-        self._strategies: list[BaseStrategy] = []
+        self._execution = ExecutionEngine(
+            self._client,
+            self._risk,
+            config.execution,
+            self._event_bus,
+            is_paper=self._is_paper,
+        )
+        self._alerts = AlertManager(config.monitoring.alerts)
+        self._circuit_breaker.set_alert_manager(self._alerts)
+
+        # Maker-mode subsystem (V2). Lazily built only when enabled so the
+        # existing taker-mode bot continues to run without the new wiring.
+        self._maker: MakerOrchestrator | None = None
+        self._telegram: TelegramAlerter | None = None
+        self._validation_gate: PaperValidationGate | None = None
+        if config.maker.enabled:
+            self._telegram = TelegramAlerter(
+                self._alerts,
+                heartbeat_interval_s=config.deployment.heartbeat_interval_s,
+            )
+            self._validation_gate = PaperValidationGate(
+                state_path=os.path.join(
+                    config.bot.data_dir, "paper_validation.json"
+                ),
+                starting_equity_usd=config.risk.bankroll_usd,
+            )
+            self._maker = MakerOrchestrator(
+                maker_cfg=config.maker,
+                scanner=self._scanner,
+                pipeline=self._pipeline,
+                exchange_feed=self._exchange_feed,
+                is_paper=self._is_paper,
+                client=None,  # paper mode; live wiring lands with EIP-712
+                telegram=self._telegram,
+                validation_gate=self._validation_gate,
+            )
+
+        self._storage = Storage(db_path=os.path.join(config.bot.data_dir, "bot.db"))
+        self._features = FeaturesLogger(
+            db_path=os.path.join(config.bot.data_dir, "features.db"),
+        )
+
+        # Strategies — built from config
+        self._strategies = self._build_strategies()
+        for s in self._strategies:
+            if hasattr(s, "set_exchange_feed"):
+                s.set_exchange_feed(self._exchange_feed.state)
+
         self._aggregator = StrategyAggregator(
             min_confidence=config.strategies.aggregation.min_confidence,
             conflict_resolution=config.strategies.aggregation.conflict_resolution,
             strategy_weights=config.strategies.aggregation.strategy_weights,
             min_net_score=config.strategies.aggregation.min_net_score,
         )
-        self._backfill_client: httpx.AsyncClient | None = None
-        self._backfill_task: asyncio.Task | None = None
-        self._services_started = False
 
-        # Configure decision log
-        decision_log.configure(
-            path=config.decision_log.path,
-            flush_every=config.decision_log.flush_every,
-        )
-
-    @staticmethod
-    def _safe_env(env_var: str) -> str:
-        return os.environ.get(env_var, "")
+        # Trading-loop state
+        # Map market_id -> expiry timestamp; pruned each cycle
+        self._force_closed_markets: dict[str, float] = {}
+        self._market_cooldown: dict[str, float] = {}
+        self._last_signal_ts: dict[str, float] = {}
+        self._cycle_count: int = 0
+        self._tasks: list[asyncio.Task] = []
+        # Halt diagnostic: tracks how long the position cap has been pegged
+        # so we can surface "bot is throttled because all slots are stuck"
+        # in the logs instead of looking like a silent freeze.
+        self._cap_pegged_since: float | None = None
+        self._last_cap_warning_ts: float = 0.0
 
     @property
-    def config(self): return self._config
+    def is_paper(self) -> bool:
+        return self._is_paper
+
+    # ─────────────────────────────────────────────────────────────────
+    #  Public accessors used by the dashboard
+    # ─────────────────────────────────────────────────────────────────
+
     @property
-    def position_manager(self): return self._position_manager
+    def running(self) -> bool:
+        return self._running
+
     @property
-    def circuit_breaker(self): return self._circuit_breaker
+    def config(self) -> Config:
+        return self._config
+
     @property
-    def risk_manager(self): return self._risk_manager
+    def circuit_breaker(self) -> CircuitBreaker:
+        return self._circuit_breaker
+
     @property
-    def execution_engine(self): return self._execution_engine
+    def scanner(self) -> MarketScanner:
+        return self._scanner
+
     @property
-    def scanner(self): return self._scanner
+    def strategies(self) -> list[BaseStrategy]:
+        return self._strategies
+
     @property
-    def exchange_feed(self): return self._exchange_feed
+    def position_manager(self) -> PositionManager:
+        return self._positions
+
     @property
-    def strategies(self): return self._strategies
+    def data_pipeline(self) -> DataPipeline:
+        return self._pipeline
+
     @property
-    def running(self): return self._running
+    def exchange_feed(self) -> ExchangeFeed:
+        return self._exchange_feed
+
     @property
-    def data_pipeline(self): return self._data_pipeline
+    def event_bus(self) -> EventBus:
+        return self._event_bus
+
     @property
-    def storage(self): return self._storage
+    def execution(self) -> ExecutionEngine:
+        return self._execution
+
     @property
-    def features_logger(self): return self._features_logger
+    def maker(self) -> MakerOrchestrator | None:
+        """Maker-mode orchestrator (None when config.maker.enabled=False)."""
+        return self._maker
 
-    # ═════════════════════════════════════════════════════════════════
-    #  STARTUP VALIDATION (unchanged; quoted from original)
-    # ═════════════════════════════════════════════════════════════════
+    @property
+    def validation_gate(self) -> PaperValidationGate | None:
+        """Paper-validation gate (None when maker mode is disabled)."""
+        return self._validation_gate
 
-    async def validate_system(self) -> tuple[bool, list[str]]:
-        errors: list[str] = []
-
-        print("\n" + "=" * 60)
-        print("  STARTUP VALIDATION")
-        print("=" * 60)
-
-        # 1. Config sanity
-        print("  [1/6] Config ............................ ", end="", flush=True)
-        try:
-            assert self._config is not None
-            assert self._config.bot.mode in ("paper", "live"), (
-                f"bot.mode must be 'paper' or 'live', got {self._config.bot.mode!r}"
-            )
-            assert self._config.bot.data_dir, "bot.data_dir is empty"
-            if not self._config.strategies.enabled:
-                raise AssertionError("no strategies enabled in config")
-            print("OK")
-        except Exception as e:
-            print("FAIL")
-            errors.append(f"Config invalid: {e}")
-            return False, errors
-
-        # 2. Storage (bot.db)
-        print("  [2/6] Storage (bot.db) .................. ", end="", flush=True)
-        try:
-            await self._storage.initialize()
-            print("OK")
-        except Exception as e:
-            print("FAIL")
-            errors.append(f"Storage initialisation failed: {type(e).__name__}: {e}")
-            return False, errors
-
-        # 3. Features DB (features.db)
-        print("  [3/6] Features DB (features.db) ......... ", end="", flush=True)
-        try:
-            await self._features_logger.start()
-            unsettled = await self._features_logger.count_unsettled()
-            print(f"OK (existing unsettled rows: {unsettled})")
-        except Exception as e:
-            print("FAIL")
-            errors.append(f"Features logger failed: {type(e).__name__}: {e}")
-            return False, errors
-
-        # 4. HTTP clients + exchange feed
-        print("  [4/6] Exchange feed (Binance WS) ........ ", end="", flush=True)
-        try:
-            await self._client.start()
-            await self._exchange_feed.start()
-            self._backfill_client = httpx.AsyncClient(timeout=10.0)
-
-            btc = self._exchange_feed.get_feed("BTC")
-            if btc is None:
-                raise RuntimeError("BTC feed not created in ExchangePriceFeed")
-
-            deadline = time.time() + _STARTUP_FEED_TIMEOUT_S
-            while time.time() < deadline:
-                if btc.last_price > 0 and len(btc.ticks) >= 2:
-                    break
-                await asyncio.sleep(0.2)
-
-            if btc.last_price <= 0:
-                raise RuntimeError(
-                    f"No BTC ticks received within {_STARTUP_FEED_TIMEOUT_S}s "
-                    f"(check internet / firewall to stream.binance.com:9443)"
-                )
-            print(f"OK (BTC=${btc.last_price:,.2f}, ticks={len(btc.ticks)})")
-        except Exception as e:
-            print("FAIL")
-            errors.append(f"Exchange feed failed: {type(e).__name__}: {e}")
-            return False, errors
-
-        # 5. Strategies instantiate
-        print("  [5/6] Strategies ........................ ", end="", flush=True)
-        try:
-            self._strategies = []
-            for sc in self._config.strategies.enabled:
-                cls = STRATEGY_REGISTRY.get(sc.name) or _lazy_import_killed(sc.name)
-                if cls is None:
-                    raise RuntimeError(
-                        f"Strategy {sc.name!r} is not registered. "
-                        f"Available: {sorted(STRATEGY_REGISTRY)}"
-                    )
-                params = {k: v for k, v in sc.params.items() if k != "exchange_symbol"}
-                try:
-                    strategy = cls(**params)
-                except TypeError as te:
-                    raise RuntimeError(
-                        f"{sc.name} init failed: {te}. "
-                        f"Provided params: {list(params)}"
-                    ) from te
-
-                if hasattr(strategy, "set_exchange_feed"):
-                    feed = self._exchange_feed.get_feed(sc.params.get("exchange_symbol", "BTC"))
-                    if feed is not None:
-                        strategy.set_exchange_feed(feed)
-
-                self._strategies.append(strategy)
-
-            if not self._strategies:
-                raise RuntimeError("no strategies loaded")
-            names = ", ".join(s.name for s in self._strategies)
-            print(f"OK ({len(self._strategies)}: {names})")
-        except Exception as e:
-            print("FAIL")
-            errors.append(f"Strategy init failed: {type(e).__name__}: {e}")
-            return False, errors
-
-        # 6. Market scan
-        print("  [6/6] Market scan ....................... ", end="", flush=True)
-        try:
-            markets = await asyncio.wait_for(
-                self._client.get_markets(active=True),
-                timeout=_STARTUP_SCAN_TIMEOUT_S,
-            )
-            from polybot.scanner.scanner import classify_btc_market
-            btc_count = sum(1 for m in markets if classify_btc_market(m.question))
-            if btc_count == 0:
-                raise RuntimeError(
-                    f"no BTC Up/Down markets found (scanned {len(markets)} markets). "
-                    f"Try loosening scanner.btc_timeframes or check Polymarket status."
-                )
-            print(f"OK ({btc_count} BTC Up/Down markets available)")
-        except asyncio.TimeoutError:
-            print("FAIL")
-            errors.append(
-                f"Market scan timed out after {_STARTUP_SCAN_TIMEOUT_S}s "
-                f"(Polymarket Gamma API slow / unreachable)"
-            )
-            return False, errors
-        except Exception as e:
-            print("FAIL")
-            errors.append(f"Market scan failed: {type(e).__name__}: {e}")
-            return False, errors
-
-        self._services_started = True
-        print("=" * 60)
-        print("  VALIDATION PASSED — starting trading loop")
-        print("=" * 60 + "\n")
-        return True, []
-
-    # ═════════════════════════════════════════════════════════════════
-    #  LIFECYCLE
-    # ═════════════════════════════════════════════════════════════════
+    # ─────────────────────────────────────────────────────────────────
+    #  Lifecycle
+    # ─────────────────────────────────────────────────────────────────
 
     async def start(self) -> None:
-        logger.info("bot_starting", name=self._config.bot.name, mode=self._config.bot.mode)
+        """Start every component and the trading loop."""
+        logger.info(
+            "bot_starting",
+            mode=self._config.bot.mode,
+            bankroll_usd=self._config.risk.bankroll_usd,
+            strategies=[s.name for s in self._strategies],
+        )
 
-        if not self._services_started:
-            await self._storage.initialize()
-            await self._features_logger.start()
-            await self._client.start()
-            await self._exchange_feed.start()
-            if self._backfill_client is None:
-                self._backfill_client = httpx.AsyncClient(timeout=10.0)
+        await self._client.start()
+        await self._ws.start()
+        await self._exchange_feed.start()
+        await self._scanner.start()
+        await self._pipeline.start()
+        await self._alerts.start()
+        await self._storage.initialize()
+        # Paper-mode trade history is ephemeral — clear it so the dashboard
+        # doesn't carry blow-ups (or any prior trades) from earlier sessions
+        # into a fresh $0 P&L. Live mode persists.
+        if self._is_paper:
+            await self._storage.clear_session_data()
 
-            for sc in self._config.strategies.enabled:
-                cls = STRATEGY_REGISTRY.get(sc.name) or _lazy_import_killed(sc.name)
-                if not cls:
-                    logger.warning("strategy_not_found", name=sc.name)
-                    continue
-                params = {k: v for k, v in sc.params.items() if k != "exchange_symbol"}
-                try:
-                    strategy = cls(**params)
-                except TypeError as e:
-                    logger.error("strategy_init_failed", name=sc.name, error=str(e))
-                    continue
-                if hasattr(strategy, "set_exchange_feed"):
-                    feed = self._exchange_feed.get_feed(sc.params.get("exchange_symbol", "BTC"))
-                    if feed:
-                        strategy.set_exchange_feed(feed)
-                self._strategies.append(strategy)
-                logger.info("strategy_loaded", name=sc.name)
-
-            self._services_started = True
-
-        if self._config.is_live:
-            try:
-                self._wallet_balance = await self._client.get_balance()
-            except Exception as e:
-                logger.error("get_balance_failed", error=str(e))
-                self._wallet_balance = 0.0
-        else:
-            self._wallet_balance = DEFAULT_PAPER_BALANCE
-            logger.info("paper_balance_set", balance=self._wallet_balance)
-
+        # Event subscriptions
+        self._event_bus.subscribe("order_filled", self._on_order_filled)
         self._event_bus.subscribe("market_discovered", self._on_market_discovered)
         self._event_bus.subscribe("market_removed", self._on_market_removed)
-        self._event_bus.subscribe("order_filled", self._on_order_filled)
-
-        await self._scanner.start()
-        await self._ws_manager.start()
-
-        self._backfill_task = asyncio.create_task(self._settlement_backfill_loop())
 
         self._running = True
-        logger.info(
-            "bot_started",
-            strategies=[s.name for s in self._strategies],
-            loop_interval_ms=self._config.execution.loop_interval_ms,
-            cooldown_s=self._config.risk.min_trade_interval_seconds,
-            cooldown_per_market=self._config.execution.cooldown_per_market,
-        )
-        await self._trading_loop()
+        self._tasks.append(asyncio.create_task(self._trading_loop()))
+        self._tasks.append(asyncio.create_task(self._exits_loop()))
+        self._tasks.append(asyncio.create_task(self._settlement_backfill_loop()))
+        self._tasks.append(asyncio.create_task(self._auto_close_loop()))
+        self._tasks.append(asyncio.create_task(self._daily_summary_loop()))
+        self._tasks.append(asyncio.create_task(self._status_log_loop()))
+
+        if self._maker is not None:
+            await self._maker.start()
+        if self._telegram is not None:
+            await self._telegram.start()
+
+        if self._config.features_retention.enabled:
+            self._tasks.append(
+                asyncio.create_task(self._features_cleanup_loop())
+            )
+
+        logger.info("bot_started", paper=self._is_paper)
 
     async def stop(self) -> None:
+        """Graceful shutdown with drain window."""
         logger.info("bot_stopping")
         self._running = False
-        try:
-            await self._execution_engine.cancel_all()
-        except Exception as e:
-            logger.error("cancel_all_err", error=str(e))
-        if self._backfill_task:
-            self._backfill_task.cancel()
-            try:
-                await self._backfill_task
-            except (asyncio.CancelledError, Exception):
-                pass
-        for coro, name in [
-            (self._scanner.stop(), "scanner"),
-            (self._ws_manager.stop(), "ws_manager"),
-            (self._exchange_feed.stop(), "exchange_feed"),
-            (self._client.close(), "client"),
-            (self._features_logger.stop(), "features_logger"),
-            (self._storage.close(), "storage"),
-        ]:
-            try:
-                await coro
-            except Exception as e:
-                logger.error("stop_err", component=name, error=str(e))
-        if self._backfill_client:
-            try:
-                await self._backfill_client.aclose()
-            except Exception:
-                pass
 
-        # Flush decision log
+        # Cancel main tasks first; let them drain via the running flag
         try:
-            decision_log.shutdown()
+            await asyncio.wait_for(self._drain_in_flight(), timeout=_SHUTDOWN_DRAIN_S)
+        except TimeoutError:
+            logger.warning("shutdown_drain_timeout")
+
+        for t in self._tasks:
+            t.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+
+        try:
+            await self._execution.cancel_all()
+        except Exception as e:
+            logger.warning("cancel_all_err", error=str(e))
+
+        await self._stop_maker_subsystem()
+
+        try:
+            await self._scanner.stop()
+            await self._pipeline.stop()
+            await self._exchange_feed.stop()
+            await self._ws.stop()
+            await self._alerts.stop()
+            await self._client.close()
+        except Exception as e:
+            logger.warning("shutdown_component_err", error=str(e))
+
+        try:
+            await self._storage.close()
+        except Exception:
+            pass
+        try:
+            self._features.close()
         except Exception:
             pass
 
+        shutdown_decision_log()
         logger.info("bot_stopped")
 
-    # ═════════════════════════════════════════════════════════════════
-    #  EVENT HANDLERS
-    # ═════════════════════════════════════════════════════════════════
+    async def _drain_in_flight(self) -> None:
+        """Best-effort: yield briefly so any in-flight tool calls can ack."""
+        await asyncio.sleep(0.5)
 
-    async def _on_order_filled(self, order: Order, **kwargs) -> None:
-        try:
-            self._position_manager.update_from_fill(order)
-            # Stamp the per-(strategy, market) cooldown
-            if not order.strategy.startswith("exit_") and not order.strategy.startswith("auto_exit"):
-                key = (order.strategy, order.market_id)
-                self._last_trade_times[key] = time.time()
-
-            if order.avg_fill_price > 0 and order.filled_size > 0:
-                portfolio = self._position_manager.get_portfolio()
-                self._circuit_breaker.record_trade_result(portfolio.daily_pnl)
-
+    async def _stop_maker_subsystem(self) -> None:
+        """Stop maker orchestrator and telegram alerter, swallowing errors."""
+        if self._maker is not None:
             try:
-                from polybot.dashboard.app import log_trade
-                log_trade({
-                    "market_id": order.market_id,
-                    "side": order.side.value,
-                    "price": order.avg_fill_price,
-                    "size": order.filled_size,
-                    "strategy": order.strategy,
-                    "order_id": order.order_id,
-                    "target_price": order.price,
-                })
-            except (ImportError, Exception) as e:
-                logger.debug("dashboard_log_trade_err", error=str(e))
-        except Exception as e:
-            logger.error("on_order_filled_err", error=str(e), error_type=type(e).__name__)
-
-    async def _on_market_discovered(self, market) -> None:
-        try:
-            self._data_pipeline.register_market(market)
-            for token_id in market.token_ids:
-                try:
-                    await self._ws_manager.subscribe_market(token_id)
-                except Exception as e:
-                    logger.warning("ws_subscribe_err", token_id=token_id[:16], error=str(e))
-            logger.info("market_sub", id=market.id[:16], q=market.question[:50])
-        except Exception as e:
-            logger.error("on_market_discovered_err", error=str(e))
-
-    async def _on_market_removed(self, market_id: str, **kwargs) -> None:
-        try:
-            if market_id not in self._backfilled:
-                self._pending_settlement[market_id] = time.time()
-            self._data_pipeline.unregister_market(market_id)
-        except Exception as e:
-            logger.warning("on_market_removed_err", error=str(e))
-
-    # ═════════════════════════════════════════════════════════════════
-    #  HELPERS
-    # ═════════════════════════════════════════════════════════════════
-
-    def _market_time_remaining(self, market) -> float:
-        try:
-            now = datetime.utcnow()
-            end = market.end_date
-            if getattr(end, "tzinfo", None) is not None:
-                end = end.replace(tzinfo=None)
-            return (end - now).total_seconds()
-        except Exception:
-            return 0.0
-
-    def _cooldown_ok(
-        self,
-        strategy: str,
-        market_id: str,
-        confidence: float,
-    ) -> tuple[bool, str]:
-        """Check per-market or global cooldown.
-
-        Returns (allowed, reason). High-confidence signals can override the
-        cooldown after high_conf_override_after_s seconds.
-        """
-        cfg = self._config
-        cooldown_s = cfg.risk.min_trade_interval_seconds
-        per_market = cfg.execution.cooldown_per_market
-
-        if per_market:
-            key = (strategy, market_id)
-        else:
-            key = ("__global__", "__global__")
-
-        last = self._last_trade_times.get(key, 0.0)
-        if last == 0.0:
-            return True, "ok"
-
-        elapsed = time.time() - last
-        if elapsed >= cooldown_s:
-            return True, "ok"
-
-        # High-confidence override
-        if (
-            elapsed >= cfg.execution.high_conf_override_after_s
-            and confidence >= cfg.execution.high_conf_override_threshold
-        ):
-            return True, "high_conf_override"
-
-        return False, f"cooldown ({elapsed:.1f}s < {cooldown_s}s)"
-
-    async def _execute_exit(self, pos):
-        try:
-            close_side = Side.SELL if pos.side == Side.BUY else Side.BUY
-            close_order = Order(
-                market_id=pos.market_id,
-                token_id=pos.token_id,
-                side=close_side,
-                price=pos.current_price if pos.current_price > 0 else pos.avg_entry_price,
-                size=pos.size,
-                order_type=OrderType.LIMIT,
-                strategy=f"exit_{pos.strategy}",
-            )
-            portfolio = self._position_manager.get_portfolio()
-            result = await self._execution_engine.execute_order(close_order, portfolio)
-            return result
-        except Exception as e:
-            logger.error("execute_exit_err", market=pos.market_id[:16], error=str(e))
-            return None
-
-    async def _fetch_orderbook_throttled(self, market_id: str, token_id: str) -> bool:
-        now = time.time()
-        if now - self._orderbook_cache.get(market_id, 0) < 1.0:
-            return False
-        try:
-            ob = await self._client.get_orderbook(token_id)
-            self._data_pipeline.ingest_orderbook(market_id, ob)
-            self._orderbook_cache[market_id] = now
-            self._ob_fail_count[market_id] = 0
-            return True
-        except Exception as e:
-            fails = self._ob_fail_count.get(market_id, 0) + 1
-            self._ob_fail_count[market_id] = fails
-            if fails % 5 == 1:
-                logger.warning(
-                    "ob_fetch_fail",
-                    m=market_id[:12],
-                    consecutive_fails=fails,
-                    error=str(e)[:80],
-                )
-            return False
-
-    # ═════════════════════════════════════════════════════════════════
-    #  TRADING LOOP — multi-trade per cycle, per-market cooldown
-    # ═════════════════════════════════════════════════════════════════
-
-    async def _trading_loop(self) -> None:
-        cycle_count = 0
-        loop_interval_s = self._config.execution.loop_interval_ms / 1000.0
-        max_per_cycle = self._config.execution.max_trades_per_cycle
-        max_per_market_per_cycle = self._config.execution.max_trades_per_market_per_cycle
-
-        while self._running:
+                await self._maker.stop()
+            except Exception as e:
+                logger.warning("maker_stop_err", error=str(e))
+        if self._telegram is not None:
             try:
-                cycle_start = time.time()
-                cycle_count += 1
+                await self._telegram.stop()
+            except Exception as e:
+                logger.warning("telegram_stop_err", error=str(e))
+        if self._validation_gate is not None:
+            try:
+                self._validation_gate.save()
+            except Exception as e:
+                logger.warning("validation_gate_save_err", error=str(e))
 
-                if not self._circuit_breaker.is_trading_allowed:
-                    await asyncio.sleep(3)
-                    continue
+    # ─────────────────────────────────────────────────────────────────
+    #  Strategy construction
+    # ─────────────────────────────────────────────────────────────────
 
-                if self._config.is_live and cycle_count % 30 == 0:
-                    try:
-                        bal = await self._client.get_balance()
-                        if bal > 0:
-                            self._wallet_balance = bal
-                    except Exception as e:
-                        logger.debug("balance_refresh_err", error=str(e))
-
-                active_markets = self._scanner.active_markets
-                try:
-                    sorted_markets = sorted(
-                        active_markets.items(),
-                        key=lambda x: self._market_time_remaining(x[1]),
-                        reverse=True,
-                    )
-                except Exception as e:
-                    logger.warning("market_sort_err", error=str(e))
-                    sorted_markets = list(active_markets.items())
-
-                btc_feed = self._exchange_feed.get_feed("BTC")
-
-                # Phase 1: gather all candidate signals across all markets
-                all_candidates: list[tuple] = []  # (market, market_id, signal)
-                auto_close_threshold = self._config.execution.auto_close_before_expiry_s
-
-                for market_id, market in sorted_markets:
-                    try:
-                        time_left = self._market_time_remaining(market)
-
-                        # Auto-close near expiry
-                        if time_left < auto_close_threshold:
-                            try:
-                                for p in list(self._position_manager.get_portfolio().positions):
-                                    if p.market_id == market_id:
-                                        logger.info(
-                                            "auto_close",
-                                            m=market_id[:12],
-                                            t=round(time_left),
-                                            pnl=round(p.unrealized_pnl, 4),
-                                        )
-                                        await self._execute_exit(p)
-                            except Exception as e:
-                                logger.warning("auto_close_err", m=market_id[:12], error=str(e))
-                            continue
-
-                        # Skip if no time for a meaningful trade
-                        if time_left < 60:
-                            continue
-
-                        if market.token_ids:
-                            await self._fetch_orderbook_throttled(market_id, market.token_ids[0])
-
-                        snapshot = None
-                        try:
-                            snapshot = self._data_pipeline.get_snapshot(market_id)
-                        except Exception as e:
-                            logger.debug("snapshot_err", m=market_id[:12], error=str(e))
-
-                        if not snapshot:
-                            now = time.time()
-                            last_warn = self._no_snapshot_warn.get(market_id, 0.0)
-                            if now - last_warn > _NO_SNAPSHOT_WARN_INTERVAL:
-                                self._no_snapshot_warn[market_id] = now
-                                ob_fails = self._ob_fail_count.get(market_id, 0)
-                                logger.warning(
-                                    "no_snapshot",
-                                    m=market_id[:12],
-                                    ob_fails=ob_fails,
-                                    hint="Check CLOB orderbook API or token_id validity",
-                                )
-                            continue
-
-                        try:
-                            self._position_manager.update_prices(
-                                market_id, snapshot.orderbook.mid_price
-                            )
-                        except Exception as e:
-                            logger.debug("update_prices_err", m=market_id[:12], error=str(e))
-
-                        try:
-                            await self._features_logger.log_snapshot(
-                                market_id=market_id,
-                                snapshot=snapshot,
-                                btc_feed=btc_feed,
-                                time_remaining=time_left,
-                            )
-                        except Exception as e:
-                            logger.debug("feat_log_err", m=market_id[:12], error=str(e))
-
-                        # Run all strategies on this market
-                        signals = []
-                        for strategy in self._strategies:
-                            try:
-                                sig = await strategy.evaluate(snapshot)
-                                if sig:
-                                    signals.append(sig)
-                            except Exception as e:
-                                logger.debug(
-                                    "strat_err",
-                                    s=getattr(strategy, "name", "?"),
-                                    e=str(e),
-                                )
-
-                        # Aggregate per-market signals
-                        try:
-                            final_signals = self._aggregator.aggregate(signals)
-                        except Exception as e:
-                            logger.warning("aggregate_err", error=str(e))
-                            final_signals = []
-
-                        for sig in final_signals:
-                            all_candidates.append((market, market_id, sig))
-
-                    except Exception as e:
-                        logger.error(
-                            "market_cycle_err",
-                            m=market_id[:16],
-                            error=str(e),
-                            error_type=type(e).__name__,
-                        )
-                        continue
-
-                # Phase 2: rank candidates globally and execute up to budget
-                # Score = confidence × (edge_bps if available)
-                def _score(item) -> float:
-                    sig = item[2]
-                    edge = sig.metadata.get("edge_bps", 0.0) if sig.metadata else 0.0
-                    return sig.confidence * max(edge, 1.0)
-
-                all_candidates.sort(key=_score, reverse=True)
-
-                seen_markets: set[str] = set()
-                trades_placed = 0
-
-                for market, market_id, sig in all_candidates:
-                    if trades_placed >= max_per_cycle:
-                        break
-                    if max_per_market_per_cycle and market_id in seen_markets:
-                        continue
-
-                    # Cooldown check
-                    ok, cd_reason = self._cooldown_ok(
-                        sig.strategy, market_id, sig.confidence
-                    )
-                    if not ok:
-                        logger.debug(
-                            "cooldown_block",
-                            s=sig.strategy,
-                            m=market_id[:12],
-                            r=cd_reason,
-                        )
-                        continue
-
-                    # Execute
-                    try:
-                        portfolio = self._position_manager.get_portfolio()
-                        balance = (
-                            self._wallet_balance
-                            if self._wallet_balance > 0
-                            else DEFAULT_PAPER_BALANCE
-                        )
-                        order_type = (
-                            OrderType.GTC
-                            if sig.metadata.get("is_maker_only")
-                            or sig.metadata.get("is_market_maker")
-                            else OrderType.LIMIT
-                        )
-                        order = Order(
-                            market_id=sig.market_id,
-                            token_id=market.token_ids[0] if market.token_ids else "",
-                            side=Side.BUY if sig.direction.value == "BUY" else Side.SELL,
-                            price=sig.target_price,
-                            size=sig.size_pct * balance,
-                            order_type=order_type,
-                            strategy=sig.strategy,
-                        )
-                        order.size *= self._circuit_breaker.size_multiplier
-
-                        # Apply per-timeframe cap if configured
-                        try:
-                            tf = self._scanner.get_timeframe(market_id) or ""
-                            tf_cap = self._config.risk.per_timeframe_cap_pct.get(tf)
-                            if tf_cap is not None:
-                                cap_usd = self._config.risk.bankroll_usd * tf_cap
-                                if order.size * order.price > cap_usd:
-                                    new_size = cap_usd / max(order.price, 0.01)
-                                    logger.info(
-                                        "size_capped_by_timeframe",
-                                        m=market_id[:12],
-                                        tf=tf,
-                                        old_notional=order.size * order.price,
-                                        new_notional=new_size * order.price,
-                                    )
-                                    order.size = new_size
-                        except Exception as e:
-                            logger.debug("tf_cap_err", error=str(e))
-
-                        filled = await self._execution_engine.execute_order(order, portfolio)
-                        if filled.filled_size > 0:
-                            trades_placed += 1
-                            seen_markets.add(market_id)
-                            try:
-                                from polybot.dashboard.app import log_signal
-                                log_signal({
-                                    "market_id": sig.market_id,
-                                    "strategy": sig.strategy,
-                                    "direction": sig.direction.value,
-                                    "confidence": round(sig.confidence, 3),
-                                    "reason": sig.reason,
-                                    "target_price": round(sig.target_price, 4),
-                                    "size_pct": round(sig.size_pct, 4),
-                                })
-                            except (ImportError, Exception):
-                                pass
-
-                        try:
-                            await self._storage.save_order({
-                                "order_id": filled.order_id,
-                                "market_id": filled.market_id,
-                                "token_id": filled.token_id,
-                                "side": filled.side.value,
-                                "price": filled.price,
-                                "size": filled.size,
-                                "order_type": filled.order_type.value,
-                                "status": filled.status.value,
-                                "strategy": filled.strategy,
-                                "signal_id": filled.signal_id,
-                                "filled_size": filled.filled_size,
-                                "avg_fill_price": filled.avg_fill_price,
-                                "created_at": filled.created_at.isoformat(),
-                                "updated_at": filled.created_at.isoformat(),
-                            })
-                        except Exception as e:
-                            logger.warning("save_order_err", error=str(e))
-                    except Exception as e:
-                        logger.error("signal_execution_err", error=str(e))
-
-                # Stop-loss / strategy-specific exits
-                try:
-                    exits = self._position_manager.check_exits()
-                except Exception as e:
-                    logger.warning("check_exits_err", error=str(e))
-                    exits = []
-
-                for exit_signal in exits:
-                    try:
-                        pos = exit_signal.position
-                        logger.info(
-                            "exit_exec",
-                            m=pos.market_id[:12],
-                            reason=exit_signal.reason[:60],
-                            pnl=round(pos.unrealized_pnl, 4),
-                        )
-                        await self._execute_exit(pos)
-                    except Exception as e:
-                        logger.error("exit_exec_err", error=str(e))
-
-                if cycle_count % 10 == 0:
-                    try:
-                        portfolio = self._position_manager.get_portfolio()
-                        portfolio.balance = self._wallet_balance
-                        await self._storage.save_pnl_snapshot({
-                            "timestamp": datetime.utcnow().isoformat(),
-                            "realized_pnl": portfolio.realized_pnl,
-                            "unrealized_pnl": portfolio.unrealized_pnl,
-                            "total_exposure": portfolio.total_exposure,
-                            "num_positions": len(portfolio.positions),
-                        })
-                    except Exception as e:
-                        logger.debug("pnl_snapshot_err", error=str(e))
-
-                # Periodic diagnostics including block-reason summary
-                if cycle_count % 60 == 0:
-                    if btc_feed:
-                        try:
-                            from polybot.diagnostics.decision_log import block_summary
-                            top_blocks = block_summary(top_n=8)
-                            logger.info(
-                                "feed_diag",
-                                btc=round(btc_feed.last_price, 2),
-                                tps=round(btc_feed.ticks_per_second, 1),
-                                ticks=len(btc_feed.ticks),
-                                micro_mom=round(btc_feed.micro_momentum() * 10000, 2),
-                                markets=len(active_markets),
-                                positions=len(self._position_manager.get_portfolio().positions),
-                                feat_rows=self._features_logger.rows_written,
-                                top_blocks=top_blocks,
-                            )
-                        except Exception:
-                            pass
-
-                elapsed = time.time() - cycle_start
-                await asyncio.sleep(max(loop_interval_s - elapsed, 0.05))
-
+    def _build_strategies(self) -> list[BaseStrategy]:
+        out: list[BaseStrategy] = []
+        for item in self._config.strategies.enabled:
+            cls = STRATEGY_REGISTRY.get(item.name)
+            if cls is None:
+                logger.warning("unknown_strategy", name=item.name)
+                continue
+            try:
+                instance = cls(**(item.params or {}))
+                out.append(instance)
+                logger.info("strategy_loaded", name=item.name, weight=item.weight)
             except Exception as e:
                 logger.error(
-                    "loop_error",
+                    "strategy_init_err",
+                    name=item.name,
                     error=str(e),
                     error_type=type(e).__name__,
                 )
+        return out
+
+    # ─────────────────────────────────────────────────────────────────
+    #  Event handlers
+    # ─────────────────────────────────────────────────────────────────
+
+    async def _on_market_discovered(self, market: Market, **_) -> None:
+        # Register first so any orderbook frames that arrive between the
+        # ws subscribe and the first cycle land in a buffer.
+        self._pipeline.register_market(market)
+        for token_id in market.token_ids:
+            await self._ws.subscribe_market(token_id)
+
+    async def _on_market_removed(self, market_id: str, **_) -> None:
+        # Pull token_ids from the pipeline market cache (works even with no
+        # orderbook yet), unsubscribe ws, then unregister from the pipeline.
+        market = self._pipeline.get_market(market_id)
+        if market and market.token_ids:
+            for token_id in market.token_ids:
+                await self._ws.unsubscribe_market(token_id)
+        self._pipeline.unregister_market(market_id)
+
+    async def _on_order_filled(self, order: Order, **_) -> None:
+        """Update positions, sizing-state, and storage when a fill arrives."""
+        try:
+            self._positions.update_from_fill(order)
+            await self._storage.save_order(order)
+
+            # If a maker_edge fill, update its inventory tracker
+            if order.strategy.startswith("maker_edge"):
+                strat = self._get_strategy_by_name("maker_edge")
+                if strat is not None and isinstance(strat, MakerEdgeStrategy):
+                    delta = order.filled_size if order.side == Side.BUY else -order.filled_size
+                    strat.update_inventory(
+                        market_id=order.market_id,
+                        delta_shares=delta,
+                        fill_price=order.avg_fill_price,
+                    )
+
+            # Reset maker_edge inventory whenever no position remains on the
+            # market — covers both explicit exit fills AND non-exit fills
+            # that fully netted out an opposite-side position (e.g. a SELL
+            # quote that closed the entire BUY position).
+            still_open = any(
+                p.market_id == order.market_id
+                for p in self._positions.portfolio.positions
+            )
+            if not still_open:
+                strat = self._get_strategy_by_name("maker_edge")
+                if strat is not None and isinstance(strat, MakerEdgeStrategy):
+                    strat.reset_inventory(order.market_id)
+
+        except Exception as e:
+            logger.error("on_order_filled_err", error=str(e))
+
+    def _get_strategy_by_name(self, name: str) -> BaseStrategy | None:
+        for s in self._strategies:
+            if s.name == name:
+                return s
+        return None
+
+    # ─────────────────────────────────────────────────────────────────
+    #  Trading loop
+    # ─────────────────────────────────────────────────────────────────
+
+    async def _trading_loop(self) -> None:
+        loop_interval_s = self._config.execution.loop_interval_ms / 1000.0
+        while self._running:
+            t_start = time.monotonic()
+            self._cycle_count += 1
+
+            try:
+                self._prune_force_closed()
+                await self._run_one_cycle()
+            except Exception as e:
+                logger.error(
+                    "trading_loop_err",
+                    error=str(e),
+                    error_type=type(e).__name__,
+                )
+
+            elapsed = time.monotonic() - t_start
+            sleep_s = max(0.0, loop_interval_s - elapsed)
+            await asyncio.sleep(sleep_s)
+
+    async def _run_one_cycle(self) -> None:
+        if not self._circuit_breaker.is_trading_allowed:
+            return
+
+        self._check_cap_pegged()
+
+        markets = list(self._scanner.active_markets.values())
+        if not markets:
+            return
+
+        max_per_cycle = self._config.execution.max_trades_per_cycle
+        max_per_market = self._config.execution.max_trades_per_market_per_cycle
+        trades_this_cycle = 0
+        trades_per_market: dict[str, int] = {}
+
+        for market in markets:
+            if trades_this_cycle >= max_per_cycle:
+                break
+            if market.id in self._force_closed_markets:
+                continue
+
+            snapshot = self._pipeline.get_snapshot(market.id)
+            if snapshot is None:
+                continue
+
+            # Mark-to-market all open positions in this market
+            self._positions.update_prices(market.id, snapshot.orderbook.mid_price)
+
+            # Strategy fan-out + aggregation
+            signals = await self._collect_signals(snapshot)
+            if not signals:
+                continue
+
+            # Aggregator returns a list keyed per market; per-market loop
+            # means at most one survives for this market_id.
+            agg_list = self._aggregator.aggregate(signals)
+            agg = agg_list[0] if agg_list else None
+            if agg is None:
+                continue
+
+            # Cooldown
+            now = time.time()
+            if self._config.execution.cooldown_per_market:
+                last = self._market_cooldown.get(market.id, 0.0)
+                if now - last < self._config.risk.min_trade_interval_seconds:
+                    last_sig = self._last_signal_ts.get(market.id, 0.0)
+                    age = now - last_sig
+                    if not (
+                        agg.confidence >= self._config.execution.high_conf_override_threshold
+                        and age >= self._config.execution.high_conf_override_after_s
+                    ):
+                        emit_decision(
+                            cycle_id=f"{self._cycle_count:05d}",
+                            strategy=f"agg({agg.strategy})",
+                            market_id=market.id,
+                            decision="BLOCKED",
+                            reason=BlockReason.COOLDOWN,
+                            confidence=agg.confidence,
+                        )
+                        continue
+
+            self._last_signal_ts[market.id] = now
+
+            if trades_per_market.get(market.id, 0) >= max_per_market:
+                continue
+
+            # Risk gate (entry)
+            timeframe = self._scanner.get_timeframe(market.id) or ""
+
+            # Compute Kelly size first so we can pre-check projected exposure
+            sizing = self._risk.kelly_size_for_signal(
+                agg,
+                bankroll=self._effective_bankroll(),
+                timeframe=timeframe,
+            )
+            sized_usd = sizing.size_usd * self._circuit_breaker.size_multiplier
+            if sized_usd <= 0:
+                continue
+
+            # Dual-direction arb opens TWO positions per signal (YES+NO legs);
+            # the position cap must reserve both slots, otherwise a single
+            # dual signal can push the portfolio past max_positions and
+            # permanently lock out subsequent entries (those legs are
+            # held-to-expiry).
+            agg_meta = agg.metadata or {}
+            projected_positions = 2 if agg_meta.get("is_dual_direction") else 1
+
+            ok, reason = self._risk.can_open_position(
+                self._positions.portfolio,
+                agg,
+                timeframe=timeframe,
+                projected_notional=sized_usd,
+                projected_positions=projected_positions,
+            )
+            if not ok:
+                continue
+
+            # Build order with metadata propagated from signal
+            order = self._build_order(agg, sized_usd, snapshot)
+            if order is None:
+                continue
+
+            executed = await self._execution.execute_order(
+                order, self._positions.portfolio
+            )
+
+            if executed.status.value == "FILLED":
+                trades_this_cycle += 1
+                trades_per_market[market.id] = trades_per_market.get(market.id, 0) + 1
+                self._market_cooldown[market.id] = now
+                # Track exposure delta
+                self._risk.record_open_exposure(
+                    agg.strategy, executed.filled_size * executed.avg_fill_price
+                )
+                # Honest gate: `ok` in the decision log means a trade
+                # ACTUALLY executed — emitted here, after aggregation + risk
+                # + execution all passed. Strategies emit `signal_proposed`
+                # for their candidates; only this line counts as a trade.
+                emit_decision(
+                    cycle_id=f"{self._cycle_count:05d}",
+                    strategy=agg.strategy,
+                    market_id=market.id,
+                    timeframe=timeframe,
+                    mid=executed.avg_fill_price,
+                    confidence=agg.confidence,
+                    decision=executed.side.value,
+                    reason=BlockReason.OK,
+                    size_usd=executed.filled_size * executed.avg_fill_price,
+                )
+                # Log features (best-effort)
                 try:
-                    self._circuit_breaker.record_api_error()
+                    self._features.log_signal(snapshot, agg, executed)
                 except Exception:
                     pass
-                await asyncio.sleep(3)
 
-    # ═════════════════════════════════════════════════════════════════
-    #  SETTLEMENT BACKFILL (unchanged from original)
-    # ═════════════════════════════════════════════════════════════════
+    async def _collect_signals(self, snapshot: MarketSnapshot) -> list[Signal]:
+        """Run every strategy concurrently and gather their non-None signals."""
+        coros = [s.evaluate(snapshot) for s in self._strategies]
+        results = await asyncio.gather(*coros, return_exceptions=True)
+        out: list[Signal] = []
+        for s, r in zip(self._strategies, results):
+            if isinstance(r, Exception):
+                logger.warning("strategy_err", name=s.name, error=str(r))
+                continue
+            if r is not None:
+                out.append(r)
+        return out
 
-    async def _settlement_backfill_loop(self) -> None:
+    def _build_order(
+        self,
+        signal: Signal,
+        sized_usd: float,
+        snapshot: MarketSnapshot,
+    ) -> Order | None:
+        """Construct an Order from a signal, propagating signal.metadata."""
+        # Find the right token_id for the chosen outcome
+        outcome_idx = 0
+        try:
+            outcomes_lower = [o.lower() for o in snapshot.market.outcomes]
+            outcome_idx = outcomes_lower.index(signal.outcome.lower())
+        except (ValueError, AttributeError):
+            outcome_idx = 0
+
+        if outcome_idx >= len(snapshot.market.token_ids):
+            logger.warning(
+                "build_order_token_missing",
+                m=snapshot.market.id[:12],
+                outcome=signal.outcome,
+                tokens=len(snapshot.market.token_ids),
+            )
+            return None
+
+        token_id = snapshot.market.token_ids[outcome_idx]
+
+        # Inject NO-leg token_id into metadata for dual-direction arb
+        merged_meta = dict(signal.metadata or {})
+        if merged_meta.get("is_dual_direction") and not merged_meta.get("no_token_id"):
+            other_idx = 1 - outcome_idx
+            if 0 <= other_idx < len(snapshot.market.token_ids):
+                merged_meta["no_token_id"] = snapshot.market.token_ids[other_idx]
+
+        # Convert sized_usd → shares at signal.target_price
+        if signal.target_price <= 0:
+            return None
+        size_shares = sized_usd / signal.target_price
+
+        side = Side.BUY if signal.direction == Direction.BUY else Side.SELL
+
+        return Order(
+            market_id=signal.market_id,
+            token_id=token_id,
+            side=side,
+            price=signal.target_price,
+            size=size_shares,
+            order_type=OrderType.GTC,
+            strategy=signal.strategy,
+            signal_id=f"sig-{int(time.time()*1000)}",
+            metadata=merged_meta,
+        )
+
+    def _effective_bankroll(self) -> float:
+        """Paper bankroll = config; live bankroll = wallet balance."""
+        if self._is_paper:
+            return float(self._config.risk.bankroll_usd)
+        # Live mode would query wallet — for now, fall back to config too
+        return float(self._config.risk.bankroll_usd)
+
+    def _prune_force_closed(self) -> None:
+        if not self._force_closed_markets:
+            return
+        now = time.time()
+        expired = [m for m, ts in self._force_closed_markets.items() if ts < now]
+        for m in expired:
+            self._force_closed_markets.pop(m, None)
+
+    def _check_cap_pegged(self) -> None:
+        """Log a warning when the position cap has been full for too long.
+
+        Without this signal the bot looks identical (RUNNING, dashboard
+        ticking) whether it's actively scanning or sitting locked out by
+        held-to-expiry positions.
+        """
+        cap = self._config.risk.max_positions
+        n_open = len(self._positions.portfolio.positions)
+        now = time.time()
+
+        if n_open >= cap:
+            if self._cap_pegged_since is None:
+                self._cap_pegged_since = now
+            elapsed = now - self._cap_pegged_since
+            # Re-warn every 60s while the cap stays pegged so the operator
+            # sees ongoing throttling, not just the first occurrence.
+            if elapsed >= 60.0 and (now - self._last_cap_warning_ts) >= 60.0:
+                self._last_cap_warning_ts = now
+                logger.warning(
+                    "position_cap_pegged",
+                    open=n_open,
+                    cap=cap,
+                    pegged_for_s=round(elapsed, 0),
+                    note="no new entries will be accepted until a slot frees",
+                )
+        else:
+            if self._cap_pegged_since is not None:
+                logger.info(
+                    "position_cap_released",
+                    open=n_open,
+                    cap=cap,
+                    was_pegged_for_s=round(now - self._cap_pegged_since, 0),
+                )
+            self._cap_pegged_since = None
+
+    # ─────────────────────────────────────────────────────────────────
+    #  Exits + auto-close + settlement
+    # ─────────────────────────────────────────────────────────────────
+
+    async def _exits_loop(self) -> None:
+        """Periodically check open positions for exit conditions."""
         while self._running:
             try:
-                await asyncio.sleep(_SETTLEMENT_BACKFILL_INTERVAL)
-                if not self._pending_settlement:
-                    continue
+                exits = self._positions.check_exits()
+                for ex in exits:
+                    await self._execute_exit(ex.position, ex.reason, force=False)
+            except Exception as e:
+                logger.warning("exits_loop_err", error=str(e))
+            await asyncio.sleep(1.0)
 
-                now = time.time()
-                ready = [
-                    mid for mid, ts in list(self._pending_settlement.items())
-                    if now - ts >= 30.0
-                ]
-                for market_id in ready:
-                    try:
-                        settled = await self._query_market_settlement(market_id)
-                        if settled is not None:
-                            await self._features_logger.backfill_settlement(market_id, settled)
-                            self._backfilled.add(market_id)
-                            self._pending_settlement.pop(market_id, None)
-                        else:
-                            if now - self._pending_settlement.get(market_id, now) > 600.0:
-                                logger.warning("backfill_giveup", m=market_id[:16])
-                                self._pending_settlement.pop(market_id, None)
-                    except Exception as e:
-                        logger.debug("backfill_one_err", m=market_id[:16], error=str(e))
+    async def _auto_close_loop(self) -> None:
+        """Force-close positions in markets that are about to expire."""
+        threshold_s = self._config.execution.auto_close_before_expiry_s
+        while self._running:
+            try:
+                now = datetime.utcnow()
+                for p in list(self._positions.portfolio.positions):
+                    market = self._scanner.active_markets.get(p.market_id)
+                    if market is None:
+                        continue
+                    end = market.end_date
+                    if getattr(end, "tzinfo", None) is not None:
+                        end = end.replace(tzinfo=None)
+                    t_rem = (end - now).total_seconds()
+                    if t_rem <= threshold_s and p.market_id not in self._force_closed_markets:
+                        await self._execute_exit(
+                            p, f"auto_close_before_expiry (t_rem={t_rem:.0f}s)",
+                            force=True,
+                        )
+                        # Mark as force-closed, expire from set after TTL
+                        self._force_closed_markets[p.market_id] = (
+                            time.time() + _FORCE_CLOSED_TTL_S
+                        )
+            except Exception as e:
+                logger.warning("auto_close_loop_err", error=str(e))
+            await asyncio.sleep(2.0)
 
+    async def _execute_exit(self, position, reason: str, force: bool = False) -> None:
+        """Submit an exit order for an open position."""
+        snapshot = self._pipeline.get_snapshot(position.market_id)
+        if snapshot is None and not force:
+            return
+
+        # Exit price: hit the appropriate side of the position's OWN token
+        # book, never the opposite leg's. Binary markets have two tokens with
+        # mirror books (≈1.0 apart); reading the wrong one would close the
+        # position at ~the inverse price, which is catastrophic.
+        position_ob = self._pipeline.get_orderbook(
+            position.market_id, position.token_id,
+        )
+        if position_ob is not None:
+            if position.side == Side.BUY:
+                exit_price = position_ob.best_bid or position.current_price
+            else:
+                exit_price = position_ob.best_ask or position.current_price
+        elif snapshot is not None and (
+            # Fallback: only use the snapshot's primary book if it actually
+            # belongs to this position's token (single-token markets / tests).
+            getattr(snapshot.orderbook, "market_id", "") == position.token_id
+        ):
+            if position.side == Side.BUY:
+                exit_price = snapshot.orderbook.best_bid or position.current_price
+            else:
+                exit_price = snapshot.orderbook.best_ask or position.current_price
+        else:
+            exit_price = position.current_price or position.avg_entry_price
+
+        exit_price = max(0.001, min(0.999, exit_price))
+
+        # Sanity bound: refuse to exit at a price more than 30% adverse to
+        # entry unless this is a forced auto-close. Catches stale-book and
+        # cross-token mispricing before they realise a 90%+ loss.
+        if not force:
+            entry = position.avg_entry_price
+            if entry > 0:
+                if position.side == Side.BUY:
+                    adverse = (entry - exit_price) / entry
+                else:
+                    adverse = (exit_price - entry) / entry
+                if adverse > 0.30:
+                    logger.warning(
+                        "exit_price_sanity_block",
+                        m=position.market_id[:12],
+                        strat=position.strategy,
+                        entry=round(entry, 4),
+                        exit_px=round(exit_price, 4),
+                        adverse_pct=round(adverse * 100, 1),
+                        reason=reason,
+                        note="refusing to realise; will retry on next exits cycle with fresh book",
+                    )
+                    return
+
+        # Flip side
+        side = Side.SELL if position.side == Side.BUY else Side.BUY
+
+        strat_label = "auto_exit" if force else "exit"
+        order = Order(
+            market_id=position.market_id,
+            token_id=position.token_id,
+            side=side,
+            price=exit_price,
+            size=position.size,
+            order_type=OrderType.GTC,
+            strategy=f"{strat_label}_{position.strategy}",
+            signal_id=f"exit-{int(time.time()*1000)}",
+            metadata={"exit_reason": reason, "force": force},
+        )
+
+        # Snapshot realised P&L *before* the exit fill so we can compute the
+        # exact delta this exit produced. Without this the RiskManager and
+        # CircuitBreaker never see real P&L and their loss-tracking gates
+        # are silently disabled.
+        realized_before = self._positions.portfolio.realized_pnl
+
+        try:
+            executed = await self._execution.execute_order(
+                order, self._positions.portfolio
+            )
+            if executed.status.value == "FILLED":
+                pnl_delta = self._positions.portfolio.realized_pnl - realized_before
+                self._risk.record_pnl(position.strategy, pnl_delta)
+                self._circuit_breaker.record_trade_result(pnl_delta)
+                # Daily-loss check
+                if (
+                    self._positions.portfolio.daily_pnl
+                    <= -abs(self._config.risk.max_daily_loss)
+                ):
+                    self._circuit_breaker.record_daily_loss_breach()
+            elif executed.status.value == "REJECTED":
+                logger.error(
+                    "exit_rejected",
+                    m=position.market_id[:12],
+                    reason=reason,
+                )
+        except LiveTradingNotImplementedError:
+            logger.error(
+                "exit_live_not_implemented",
+                m=position.market_id[:12],
+            )
+        except Exception as e:
+            logger.error(
+                "execute_exit_err",
+                m=position.market_id[:12],
+                reason=reason,
+                error=str(e),
+            )
+
+    async def _settlement_backfill_loop(self) -> None:
+        """Reconcile positions in resolved markets against actual settlement."""
+        while self._running:
+            try:
+                # Look for positions whose markets disappeared from scanner
+                active_ids = set(self._scanner.active_markets)
+                for p in list(self._positions.portfolio.positions):
+                    if p.market_id not in active_ids:
+                        # Market gone; if not already force-closed, do it now
+                        if p.market_id not in self._force_closed_markets:
+                            await self._execute_exit(
+                                p, "settlement_backfill", force=True
+                            )
+                            self._force_closed_markets[p.market_id] = (
+                                time.time() + _FORCE_CLOSED_TTL_S
+                            )
+            except Exception as e:
+                logger.warning("settlement_backfill_err", error=str(e))
+            await asyncio.sleep(15.0)
+
+    # ─────────────────────────────────────────────────────────────────
+    #  Periodic maintenance
+    # ─────────────────────────────────────────────────────────────────
+
+    async def _features_cleanup_loop(self) -> None:
+        cfg = self._config.features_retention
+        interval_s = max(1, cfg.cleanup_interval_hours) * 3600
+        await asyncio.sleep(60)  # initial settle
+        while self._running:
+            try:
+                deleted = self._features.cleanup_old_rows(keep_days=cfg.keep_days)
+                logger.info("features_cleanup", deleted_rows=deleted, keep_days=cfg.keep_days)
+            except Exception as e:
+                logger.warning("features_cleanup_err", error=str(e))
+            await asyncio.sleep(interval_s)
+
+    async def _status_log_loop(self) -> None:
+        """Emit a one-line bot-status heartbeat every minute.
+
+        The bot used to look identical (RUNNING + ticking timestamps) whether
+        it was actively trading, locked out by the position cap, or sitting
+        with a dead BTC feed. This heartbeat surfaces what the bot is
+        actually doing — feed health, open positions, recent block reasons —
+        so the operator can tell *why* no trades are firing without having
+        to grep the decision log.
+        """
+        await asyncio.sleep(30)  # initial settle
+        while self._running:
+            try:
+                self._emit_status()
+            except Exception as e:
+                logger.debug("status_log_err", error=str(e))
+            await asyncio.sleep(60)
+
+    def _emit_status(self) -> None:
+        portfolio = self._positions.portfolio
+        cap = self._config.risk.max_positions
+        n_open = len(portfolio.positions)
+        feed = self._exchange_feed
+        feed_age = feed.feed_age_s
+        cap_pegged_for = None
+        if self._cap_pegged_since is not None:
+            cap_pegged_for = round(time.time() - self._cap_pegged_since, 0)
+
+        # ATH-drawdown kill switch tick. RiskManager.record_equity()
+        # updates the peak watermark and trips _ath_killed if equity has
+        # fallen the configured threshold below peak. Without this call
+        # the switch can never fire — the value the gate compares against
+        # is never updated. The 60-second cadence of this loop is fast
+        # enough for the kill semantics (intra-minute equity moves of the
+        # required magnitude on a paper bankroll don't exist).
+        equity_usd = self._effective_bankroll() + portfolio.realized_pnl
+        try:
+            self._risk.record_equity(equity_usd)
+        except Exception as e:
+            logger.warning("record_equity_err", err=str(e)[:80])
+
+        # Paper validation gate: periodic auto-save runs from
+        # MakerOrchestrator when maker mode is on, but a quick best-effort
+        # save here means single-process crashes lose no more than the
+        # current minute's progress.
+        if self._validation_gate is not None:
+            try:
+                self._validation_gate.save()
+            except Exception as e:
+                logger.warning("validation_gate_save_err", err=str(e)[:80])
+
+        logger.info(
+            "bot_status",
+            mode=self._config.bot.mode,
+            trading_allowed=self._circuit_breaker.is_trading_allowed,
+            active_markets=len(self._scanner.active_markets),
+            open_positions=n_open,
+            max_positions=cap,
+            cap_pegged_for_s=cap_pegged_for,
+            realized_pnl=round(portfolio.realized_pnl, 2),
+            daily_pnl=round(portfolio.daily_pnl, 2),
+            btc_price=round(feed.last_price, 2) if feed.last_price > 0 else None,
+            btc_feed_age_s=round(feed_age, 0) if feed_age is not None else None,
+            btc_feed_stale=feed.is_stale,
+            btc_feed_source=feed.last_source or None,
+            ath_killed=self._risk.ath_killed,
+            peak_equity=round(self._risk.peak_equity, 2),
+            current_equity=round(equity_usd, 2),
+            top_block_reasons=block_summary(top_n=5),
+        )
+
+    async def _daily_summary_loop(self) -> None:
+        """Log a daily summary of decision-log block reasons + portfolio state."""
+        target_hour = self._config.monitoring.daily_summary_hour
+        while self._running:
+            now = datetime.now(UTC)
+            target = now.replace(hour=target_hour, minute=0, second=0, microsecond=0)
+            if now >= target:
+                target = target + timedelta(days=1)
+            sleep_s = (target - now).total_seconds()
+            try:
+                await asyncio.sleep(sleep_s)
+                self._emit_daily_summary()
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                logger.error("backfill_loop_err", error=str(e))
+                logger.warning("daily_summary_err", error=str(e))
+                await asyncio.sleep(60)
 
-    async def _query_market_settlement(self, market_id: str) -> int | None:
-        if self._backfill_client is None:
-            return None
+    def _emit_daily_summary(self) -> None:
+        portfolio = self._positions.portfolio
+        summary = {
+            "open_positions": len(portfolio.positions),
+            "daily_pnl": round(portfolio.daily_pnl, 2),
+            "realized_pnl": round(portfolio.realized_pnl, 2),
+            "total_exposure": round(portfolio.total_exposure, 2),
+            "block_reasons": block_summary(top_n=10),
+        }
+        logger.info("daily_summary", **summary)
         try:
-            resp = await self._backfill_client.get(
-                _GAMMA_MARKETS_URL,
-                params={"condition_ids": market_id, "closed": "true"},
+            asyncio.create_task(
+                self._alerts.send_alert(
+                    level=__import__("polybot.data.models", fromlist=["AlertLevel"]).AlertLevel.INFO,
+                    message="Daily summary",
+                    data=summary,
+                )
             )
-            if resp.status_code != 200:
-                return None
-            data = resp.json()
-            items = data if isinstance(data, list) else [data]
-            for item in items:
-                if not item.get("closed"):
-                    continue
-                outcome_prices_raw = item.get("outcomePrices") or item.get("outcome_prices")
-                if not outcome_prices_raw:
-                    continue
-                if isinstance(outcome_prices_raw, str):
-                    import json
-                    try:
-                        outcome_prices = json.loads(outcome_prices_raw)
-                    except Exception:
-                        continue
-                else:
-                    outcome_prices = outcome_prices_raw
-                if not isinstance(outcome_prices, (list, tuple)) or not outcome_prices:
-                    continue
-                try:
-                    yes_price = float(outcome_prices[0])
-                except (TypeError, ValueError):
-                    continue
-                return 1 if yes_price > 0.5 else 0
-        except Exception as e:
-            logger.debug("query_settle_err", m=market_id[:16], error=str(e))
-        return None
+        except Exception:
+            pass
 
 
-def cli() -> None:
-    import argparse
+# ───────────────────────────────────────────────────────────────────────────
+#  Entrypoint
+# ───────────────────────────────────────────────────────────────────────────
+
+
+async def _run(config_path: str) -> None:
+    config = load_config(config_path)
+    bot = Bot(config)
+    stop_event = asyncio.Event()
+
+    def _on_signal(*_args) -> None:
+        logger.info("signal_received_stopping")
+        stop_event.set()
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, _on_signal)
+        except NotImplementedError:
+            # Windows doesn't support signal handlers via asyncio.
+            signal.signal(sig, lambda *_a: stop_event.set())
+
+    await bot.start()
     try:
-        from dotenv import load_dotenv
-        load_dotenv()
-    except ImportError:
-        pass
+        await stop_event.wait()
+    finally:
+        await bot.stop()
 
-    parser = argparse.ArgumentParser(description="Polymarket Trading Bot")
-    parser.add_argument("--config", default="config.yaml")
-    parser.add_argument("--mode", choices=["paper", "live"])
-    parser.add_argument("--skip-validation", action="store_true")
+
+def main() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="BTC-Bot trading bot")
+    parser.add_argument("--config", default="config.yaml", help="Config YAML path")
     args = parser.parse_args()
 
-    config = load_config(args.config)
-    if args.mode:
-        config.bot.mode = args.mode
+    # Health monitor warm-up
+    get_monitor()
 
+    # Apply BOT_LOG_LEVEL env if set
+    log_level = os.environ.get("BOT_LOG_LEVEL", "INFO").upper()
     structlog.configure(
         wrapper_class=structlog.make_filtering_bound_logger(
-            {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40, "CRITICAL": 50}.get(
-                config.bot.log_level, 20
-            )
+            getattr(__import__("logging"), log_level, 20)
         ),
     )
 
-    bot = Bot(config)
-    loop = asyncio.new_event_loop()
-
-    def handle_signal(sig: int, _frame):
-        bot._running = False
-
-    signal.signal(signal.SIGINT, handle_signal)
-    try:
-        signal.signal(signal.SIGTERM, handle_signal)
-    except (ValueError, AttributeError):
-        pass
-
-    async def main_async():
-        if not args.skip_validation:
-            ok, errors = await bot.validate_system()
-            if not ok:
-                for err in errors:
-                    print(f"[x] {err}")
-                try:
-                    await bot.stop()
-                except Exception:
-                    pass
-                return
-        await bot.start()
-
-    try:
-        loop.run_until_complete(main_async())
-    except KeyboardInterrupt:
-        pass
-    finally:
-        if bot._running:
-            bot._running = False
-        try:
-            loop.run_until_complete(bot.stop())
-        except Exception:
-            pass
-        pending = asyncio.all_tasks(loop)
-        for t in pending:
-            t.cancel()
-        if pending:
-            try:
-                loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-            except Exception:
-                pass
-        loop.close()
+    asyncio.run(_run(args.config))
 
 
 if __name__ == "__main__":
-    cli()
+    main()

@@ -8,8 +8,8 @@ Strategy-specific exit rules:
 - maker_edge         : Inventory neutralisation by re-quote, no time exit here
 - Default fallback   : 5% stop, 10% TP, 5-minute timeout
 
-This rewrite adds an explicit dispatch by strategy name, so adding a new
-strategy means adding a `_exits_for_<name>()` method, not editing the trunk.
+PATCHED: update_from_fill now warns when an exit fill exceeds existing
+position size (a partial-fill leftover that previously vanished silently).
 """
 
 from __future__ import annotations
@@ -41,10 +41,22 @@ class ExitSignal:
 class PositionManager:
     """Tracks open positions, computes unrealised P&L, generates exit signals."""
 
-    def __init__(self, event_bus: EventBus) -> None:
+    def __init__(
+        self,
+        event_bus: EventBus,
+        max_hold_seconds: float = 3600.0,
+    ) -> None:
         self._event_bus = event_bus
         self._portfolio = Portfolio()
         self._position_open_ts: dict[str, float] = {}
+        self._daily_reset_at: datetime = datetime.utcnow().replace(
+            hour=0, minute=0, second=0, microsecond=0
+        ) + timedelta(days=1)
+        # Safety net: any position held longer than this is force-exited via
+        # the normal exits loop. Prevents the position cap from getting
+        # permanently pegged by held-to-expiry strategies that entered
+        # long-duration (1h / 4h / daily) markets.
+        self._max_hold_seconds = float(max_hold_seconds)
 
     @property
     def portfolio(self) -> Portfolio:
@@ -53,66 +65,102 @@ class PositionManager:
     def get_portfolio(self) -> Portfolio:
         return self._portfolio
 
+    def _maybe_reset_daily_pnl(self) -> None:
+        """Zero Portfolio.daily_pnl at the UTC day boundary.
+
+        Without this, daily_pnl accumulates forever and eventually trips the
+        daily-loss circuit breaker on a multi-day run even when each day was
+        net positive.
+        """
+        now = datetime.utcnow()
+        if now >= self._daily_reset_at:
+            self._portfolio.daily_pnl = 0.0
+            self._daily_reset_at = now.replace(
+                hour=0, minute=0, second=0, microsecond=0
+            ) + timedelta(days=1)
+            logger.info("portfolio_daily_pnl_reset", at=self._daily_reset_at.isoformat())
+
     # ─────────────────────────────────────────────────────────────────
     #  Fill handling
     # ─────────────────────────────────────────────────────────────────
 
     def update_from_fill(self, order: Order) -> None:
-        """Update positions from a filled order.
-
-        Resilient to partial fills, re-fills, and exit orders (whose strategy
-        name starts with 'exit_' or 'auto_exit').
-        """
+        """Update positions from a filled order."""
         if order.filled_size <= 0:
             return
 
+        self._maybe_reset_daily_pnl()
+
         is_exit = order.strategy.startswith("exit_") or order.strategy.startswith("auto_exit")
 
-        # Find existing position by (market_id, token_id, side)
-        # Exit orders have side opposite to position side
-        target_side = order.side
         if is_exit:
-            target_side = Side.SELL if order.side == Side.BUY else Side.BUY
+            self._apply_exit_fill(order)
+            return
 
-        existing = None
+        # Non-exit fill: a maker quote, an overshoot entry, etc.
+        # ── Net out same-market same-token opposite-side first. ──
+        # Strategies like maker_edge alternate BUY/SELL quotes to flatten
+        # inventory. Without netting, each side opens its own Position
+        # object on the same (market, token), eating two cap slots and
+        # de-syncing the strategy's net-inventory tracker from the
+        # PositionManager's two-positions view. With netting, a SELL fill
+        # closes (or reduces) the long position before opening any new
+        # short — matching standard signed-net-position semantics.
+        opposite_side = Side.SELL if order.side == Side.BUY else Side.BUY
+        opposite = None
         for p in self._portfolio.positions:
-            if p.market_id == order.market_id and p.token_id == order.token_id and p.side == target_side:
-                existing = p
+            if (p.market_id == order.market_id
+                    and p.token_id == order.token_id
+                    and p.side == opposite_side):
+                opposite = p
                 break
 
-        if is_exit and existing is not None:
-            # Close (or reduce) the position
-            close_size = min(order.filled_size, existing.size)
-            pnl = self._compute_realised_pnl(existing, order.avg_fill_price, close_size)
+        remaining_size = order.filled_size
+        if opposite is not None:
+            close_size = min(remaining_size, opposite.size)
+            pnl = self._compute_realised_pnl(
+                opposite, order.avg_fill_price, close_size,
+            )
             self._portfolio.realized_pnl += pnl
             self._portfolio.daily_pnl += pnl
-            existing.size -= close_size
-            if existing.size <= 1e-9:
-                existing.status = PositionStatus.CLOSED
-                self._portfolio.positions.remove(existing)
-                self._position_open_ts.pop(_pos_key(existing), None)
+            opposite.size -= close_size
+            if opposite.size <= 1e-9:
+                opposite.status = PositionStatus.CLOSED
+                self._portfolio.positions.remove(opposite)
+                self._position_open_ts.pop(_pos_key(opposite), None)
                 logger.info(
-                    "position_closed",
-                    m=existing.market_id[:12],
+                    "position_netted_closed",
+                    m=opposite.market_id[:12],
                     pnl=round(pnl, 4),
-                    strat=existing.strategy,
+                    strat=opposite.strategy,
                 )
             else:
                 logger.info(
-                    "position_reduced",
-                    m=existing.market_id[:12],
-                    new_size=round(existing.size, 4),
+                    "position_netted_reduced",
+                    m=opposite.market_id[:12],
+                    new_size=round(opposite.size, 4),
                     pnl=round(pnl, 4),
                 )
-            return
+            remaining_size -= close_size
 
-        # Open or add to position
+        if remaining_size <= 1e-9:
+            return  # Fully netted; no new opening.
+
+        # Open or add to a same-side position with whatever's left over.
+        existing = None
+        for p in self._portfolio.positions:
+            if (p.market_id == order.market_id
+                    and p.token_id == order.token_id
+                    and p.side == order.side):
+                existing = p
+                break
+
         if existing is None:
             pos = Position(
                 market_id=order.market_id,
                 token_id=order.token_id,
                 side=order.side,
-                size=order.filled_size,
+                size=remaining_size,
                 avg_entry_price=order.avg_fill_price,
                 current_price=order.avg_fill_price,
                 strategy=order.strategy,
@@ -130,12 +178,11 @@ class PositionManager:
                 strat=pos.strategy,
             )
         else:
-            # Add to existing — recompute weighted avg entry
-            total_size = existing.size + order.filled_size
+            total_size = existing.size + remaining_size
             if total_size > 0:
                 existing.avg_entry_price = (
                     existing.avg_entry_price * existing.size
-                    + order.avg_fill_price * order.filled_size
+                    + order.avg_fill_price * remaining_size
                 ) / total_size
                 existing.size = total_size
                 logger.info(
@@ -144,6 +191,60 @@ class PositionManager:
                     new_size=round(existing.size, 4),
                     new_avg=round(existing.avg_entry_price, 4),
                 )
+
+    def _apply_exit_fill(self, order: Order) -> None:
+        """Close (or reduce) the position matching this exit order."""
+        target_side = Side.SELL if order.side == Side.BUY else Side.BUY
+
+        existing = None
+        for p in self._portfolio.positions:
+            if (p.market_id == order.market_id
+                    and p.token_id == order.token_id
+                    and p.side == target_side):
+                existing = p
+                break
+
+        if existing is None:
+            logger.warning(
+                "exit_fill_no_position",
+                m=order.market_id[:12],
+                strat=order.strategy,
+                size=round(order.filled_size, 4),
+            )
+            return
+
+        close_size = min(order.filled_size, existing.size)
+        leftover = order.filled_size - close_size
+        if leftover > 1e-9:
+            logger.warning(
+                "exit_fill_exceeds_position",
+                m=existing.market_id[:12],
+                fill_size=round(order.filled_size, 4),
+                position_size=round(existing.size, 4),
+                leftover=round(leftover, 4),
+                note="leftover_size_discarded_did_not_open_reverse_position",
+            )
+        pnl = self._compute_realised_pnl(existing, order.avg_fill_price, close_size)
+        self._portfolio.realized_pnl += pnl
+        self._portfolio.daily_pnl += pnl
+        existing.size -= close_size
+        if existing.size <= 1e-9:
+            existing.status = PositionStatus.CLOSED
+            self._portfolio.positions.remove(existing)
+            self._position_open_ts.pop(_pos_key(existing), None)
+            logger.info(
+                "position_closed",
+                m=existing.market_id[:12],
+                pnl=round(pnl, 4),
+                strat=existing.strategy,
+            )
+        else:
+            logger.info(
+                "position_reduced",
+                m=existing.market_id[:12],
+                new_size=round(existing.size, 4),
+                pnl=round(pnl, 4),
+            )
 
     def update_prices(self, market_id: str, current_price: float) -> None:
         """Mark-to-market all positions in this market."""
@@ -178,6 +279,15 @@ class PositionManager:
 
     def _exit_reason_for(self, p: Position) -> str | None:
         """Dispatch to strategy-specific exit logic."""
+        # Universal safety net: positions stuck open beyond _max_hold_seconds
+        # are force-exited regardless of strategy. This protects the position
+        # cap from being permanently pegged when held-to-expiry strategies
+        # land in long-duration markets and can no longer rotate trades in.
+        if self._max_hold_seconds > 0:
+            opened = self._position_open_ts.get(_pos_key(p), 0.0)
+            if opened > 0 and (time.time() - opened) >= self._max_hold_seconds:
+                return f"max_hold_exceeded ({(time.time() - opened):.0f}s)"
+
         strat = (p.strategy or "").lower()
 
         if "boundary_decay" in strat:
@@ -191,17 +301,10 @@ class PositionManager:
 
         return self._exits_for_default(p)
 
-    # ─── Strategy-specific exit rules ────────────────────────────────
-
     def _exits_for_boundary_decay(self, p: Position) -> str | None:
         """Boundary decay positions: HOLD TO EXPIRY.
 
-        These trades are near-certainty terminal payoffs. The expected value
-        of holding to resolution exceeds any TP target the position might
-        cross during the final minute. The auto-close logic in main._trading_loop
-        handles closing within 20s of expiry.
-
-        We only exit early on a hard catastrophic stop (≥10% adverse), which
+        Only exit early on a hard catastrophic stop (≥10% adverse), which
         signals the BTC underlying has reversed through the strike.
         """
         unrealised_pct = self._unrealised_pct(p)
@@ -215,11 +318,9 @@ class PositionManager:
 
     def _exits_for_overshoot_reversion(self, p: Position) -> str | None:
         """Overshoot reversion: TP on reversion, timeout, hard stop."""
-        # Hard stop
         if p.unrealized_pnl <= -0.02 * (p.avg_entry_price * p.size):
             return f"overshoot_hard_stop ({p.unrealized_pnl:.4f})"
 
-        # TP at 1.2¢ favourable price move
         if p.side == Side.BUY:
             move = p.current_price - p.avg_entry_price
         else:
@@ -227,7 +328,6 @@ class PositionManager:
         if move >= 0.012:
             return f"overshoot_tp ({move:+.4f})"
 
-        # Timeout
         opened = self._position_open_ts.get(_pos_key(p), 0.0)
         if opened > 0 and (time.time() - opened) >= 120:
             return "overshoot_timeout (120s)"
@@ -235,10 +335,7 @@ class PositionManager:
         return None
 
     def _exits_for_maker_edge(self, p: Position) -> str | None:
-        """Maker positions: rebalance via re-quote, not via this path.
-
-        We only exit on extreme adverse selection or end-of-window.
-        """
+        """Maker positions: rebalance via re-quote, not via this path."""
         unrealised_pct = self._unrealised_pct(p)
         if unrealised_pct <= -0.05:
             return f"maker_adverse_selection ({unrealised_pct:.2%})"

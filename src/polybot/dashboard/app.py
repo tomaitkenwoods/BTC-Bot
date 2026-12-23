@@ -73,6 +73,20 @@ def get_bot():
 
 app = FastAPI(title="PolyBot Dashboard", version="1.0.0")
 
+
+def create_app(bot=None, config=None):
+    """Factory used by the launcher.
+
+    Wires the running Bot (and optional Config) into the module-level FastAPI
+    instance so the existing route handlers can reach them via get_bot().
+    """
+    if bot is not None:
+        set_bot(bot)
+    if config is not None:
+        # Stash for routes that may want to read config without importing main
+        app.state.config = config
+    return app
+
 _ws_clients: list[WebSocket] = []
 
 
@@ -227,9 +241,13 @@ async def get_exchange_prices() -> dict:
         return {"prices": {}}
     prices = {}
     for symbol, feed in bot.exchange_feed.feeds.items():
+        feed_age = getattr(feed, "feed_age_s", None)
         prices[symbol] = {
             "price": round(feed.last_price, 2),
             "last_update": feed.last_update,
+            "feed_age_s": round(feed_age, 1) if feed_age is not None else None,
+            "is_stale": bool(getattr(feed, "is_stale", False)),
+            "last_source": getattr(feed, "last_source", ""),
             "change_5s": round(feed.price_change_pct(5) * 100, 3),
             "change_30s": round(feed.price_change_pct(30) * 100, 3),
             "change_60s": round(feed.price_change_pct(60) * 100, 3),
@@ -256,6 +274,56 @@ async def api_analytics():
         return get_full_analytics(db_path)
     except Exception as e:
         return {"error": str(e), "edge": {}, "signal_analysis": {}, "risk": {}}
+
+
+@app.get("/api/validation")
+async def api_validation() -> dict:
+    """Paper-validation gate state + per-metric verdict.
+
+    Returns enabled=false when maker mode (and therefore the gate) is off.
+    """
+    bot = get_bot()
+    if bot is None or bot.validation_gate is None:
+        return {"enabled": False}
+    report = bot.validation_gate.evaluate()
+    return {"enabled": True, **report.as_dict()}
+
+
+@app.get("/api/maker")
+async def api_maker() -> dict:
+    """Maker-mode vitals: quote uptime, fills, inventory, latency.
+
+    Returns enabled=false when the bot is running in legacy taker mode
+    so the dashboard can suppress the Maker tab.
+    """
+    bot = get_bot()
+    if bot is None or bot.maker is None:
+        return {"enabled": False}
+    v = bot.maker.vitals()
+    market_states = []
+    for state in bot.maker.markets.values():
+        market_states.append({
+            "market_id": state.market.id,
+            "slug": state.market.slug,
+            "question": state.market.question[:80],
+            "strike": round(state.strike, 2),
+            "last_mid": round(state.last_mid, 4),
+            "net_inventory_shares": state.inventory.net_yes_shares,
+            "fills_today": state.fills_today,
+            "resting_orders": len(state.quote_manager.state.resting),
+        })
+    return {
+        "enabled": True,
+        "vitals": {
+            "quote_uptime_pct": round(v.quote_uptime_pct, 1),
+            "fills_today": v.fills_today,
+            "net_inventory_shares": v.net_inventory_shares,
+            "p95_latency_ms": round(v.p95_latency_ms, 1),
+            "active_markets": v.active_markets,
+            "latency_breaching": v.extras.get("latency_breaching", False),
+        },
+        "markets": market_states,
+    }
 
 
 @app.post("/api/bot/stop")
@@ -348,6 +416,11 @@ async def serve_dashboard() -> HTMLResponse:
         return HTMLResponse(
             content=content,
             media_type="text/html; charset=utf-8",
+            # The JS is inlined in this document. Without no-store the browser
+            # can serve a stale copy after a code update (e.g. switching
+            # branches), and the old JS throws on the new API payloads —
+            # which silently bricks the refresh loop and hides tabs.
+            headers={"Cache-Control": "no-store, must-revalidate"},
         )
     return HTMLResponse(
         content="<h1>Dashboard frontend not found</h1>",
